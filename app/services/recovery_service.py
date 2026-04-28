@@ -1,313 +1,554 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional
-import json
 import logging
+import json
+
+from sqlalchemy.exc import SQLAlchemyError
+from redis.exceptions import RedisError
 
 from app.extensions import db, redis_client
 from app.models import (
-    Vehicle, ParkingOrder, Blacklist, 
-    AbnormalBehavior, ParkingSpace, ParkingLot
+    ParkingOrder, PaymentTransaction, RecoveryRecord, Blacklist, AuditLog, User
 )
-from app.utils.plate_recognition import (
-    validate_plate, correct_plate, calculate_plate_similarity, generate_plate_variants
-)
-from app.utils.helpers import generate_id
+from app.utils.helpers import generate_id, safe_json_loads, add_days_safe
+from app.utils.plate_recognition import normalize_plate
 
 logger = logging.getLogger(__name__)
 
-class AntiEvasionService:
-    PLATE_CONFIDENCE_THRESHOLD = 0.85
-    SUSPICIOUS_BEHAVIOR_THRESHOLD = 3
-    BLACKLIST_AUTO_DURATION_DAYS = 30
+class RecoveryService:
+    RECOVERY_LEVELS = {
+        'level_1': '短信通知',
+        'level_2': '人工催收',
+        'level_3': '法律追偿'
+    }
+    
+    RECOVERY_STATUS = {
+        'pending': '待处理',
+        'processing': '处理中',
+        'resolved': '已解决',
+        'failed': '处理失败'
+    }
     
     @staticmethod
-    def verify_plate_recognition(
-        raw_plate: str, 
-        confidence: float,
-        lot_id: str,
-        additional_context: Dict = None
+    def detect_evasion_orders(
+        lot_id: str = None,
+        days_overdue: int = 3,
+        limit: int = 100
+    ) -> List[Dict]:
+        evasion_orders = []
+        
+        try:
+            cutoff_date = datetime.utcnow() - timedelta(days=days_overdue)
+            
+            query = ParkingOrder.query.filter(
+                ParkingOrder.status == 'abnormal',
+                ParkingOrder.exit_time <= cutoff_date,
+                ParkingOrder.total_amount > Decimal('0')
+            )
+            
+            if lot_id:
+                query = query.filter_by(lot_id=lot_id)
+            
+            orders = query.order_by(ParkingOrder.exit_time.desc()).limit(limit).all()
+            
+            for order in orders:
+                existing_recovery = RecoveryRecord.query.filter_by(
+                    order_id=order.id
+                ).first()
+                
+                if not existing_recovery:
+                    overdue_days = (datetime.utcnow() - order.exit_time).days if order.exit_time else 0
+                    
+                    evasion_orders.append({
+                        'order_id': order.id,
+                        'plate_number': order.plate_number,
+                        'lot_id': order.lot_id,
+                        'exit_time': order.exit_time.isoformat() if order.exit_time else None,
+                        'overdue_days': overdue_days,
+                        'amount': float(order.total_amount) if order.total_amount else 0,
+                        'user_id': order.user_id
+                    })
+            
+            return evasion_orders
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in detect_evasion_orders: {str(e)}")
+            return []
+        except Exception as e:
+            logger.error(f"Unexpected error in detect_evasion_orders: {str(e)}")
+            return []
+    
+    @staticmethod
+    def create_recovery_record(
+        order_id: str,
+        level: str = 'level_1',
+        reason: str = None,
+        operator_id: str = None
     ) -> Dict:
         result = {
-            'is_valid': False,
-            'corrected_plate': None,
-            'confidence': confidence,
-            'issues': [],
-            'suggestions': []
+            'success': False,
+            'error': None,
+            'recovery_id': None
         }
         
-        if confidence < AntiEvasionService.PLATE_CONFIDENCE_THRESHOLD:
-            result['issues'].append({
-                'type': 'low_confidence',
-                'message': f'识别置信度{confidence:.2f}低于阈值{AntiEvasionService.PLATE_CONFIDENCE_THRESHOLD}'
-            })
-        
-        is_valid, validation_issues = validate_plate(raw_plate)
-        if not is_valid:
-            result['issues'].extend(validation_issues)
-        
-        corrected = correct_plate(raw_plate)
-        result['corrected_plate'] = corrected
-        
-        if corrected != raw_plate.upper().replace(' ', ''):
-            result['suggestions'].append({
-                'original': raw_plate,
-                'corrected': corrected,
-                'similarity': calculate_plate_similarity(raw_plate, corrected)
-            })
-        
-        similar_vehicles = AntiEvasionService._find_similar_vehicles(corrected, lot_id)
-        if similar_vehicles:
-            result['similar_vehicles'] = similar_vehicles
-        
-        if len(result['issues']) == 0 and confidence >= AntiEvasionService.PLATE_CONFIDENCE_THRESHOLD:
-            result['is_valid'] = True
-        
-        return result
-    
-    @staticmethod
-    def _find_similar_vehicles(plate: str, lot_id: str, threshold: float = 0.8) -> List[Dict]:
-        similar = []
-        variants = generate_plate_variants(plate)
-        
-        active_orders = ParkingOrder.query.filter_by(
-            lot_id=lot_id,
-            status='active'
-        ).all()
-        
-        for order in active_orders:
-            similarity = calculate_plate_similarity(plate, order.plate_number)
-            if similarity >= threshold and order.plate_number != plate:
-                similar.append({
+        try:
+            if level not in RecoveryService.RECOVERY_LEVELS:
+                result['error'] = f'无效的追缴级别: {level}'
+                return result
+            
+            order = ParkingOrder.query.filter_by(id=order_id).first()
+            if not order:
+                result['error'] = '订单不存在'
+                return result
+            
+            existing = RecoveryRecord.query.filter_by(order_id=order_id).first()
+            if existing:
+                result['error'] = '该订单已有追缴记录'
+                return result
+            
+            user_info = None
+            if order.user_id:
+                user = User.query.filter_by(id=order.user_id).first()
+                if user:
+                    user_info = {
+                        'user_id': user.id,
+                        'phone': user.phone,
+                        'username': user.username
+                    }
+            
+            recovery = RecoveryRecord(
+                id=generate_id('RR'),
+                order_id=order_id,
+                plate_number=order.plate_number,
+                lot_id=order.lot_id,
+                user_id=order.user_id,
+                level=level,
+                amount=order.total_amount or Decimal('0'),
+                reason=reason or '超时未缴费',
+                status='pending',
+                operator_id=operator_id,
+                created_at=datetime.utcnow()
+            )
+            
+            db.session.add(recovery)
+            
+            audit_log = AuditLog(
+                id=generate_id('AL'),
+                user_id=operator_id or 'system',
+                action='create_recovery',
+                resource_type='recovery_record',
+                resource_id=recovery.id,
+                details={
+                    'order_id': order_id,
                     'plate_number': order.plate_number,
-                    'similarity': similarity,
-                    'order_id': order.id,
-                    'entry_time': order.entry_time.isoformat() if order.entry_time else None
-                })
-        
-        return sorted(similar, key=lambda x: x['similarity'], reverse=True)
+                    'level': level,
+                    'amount': float(order.total_amount) if order.total_amount else 0
+                },
+                risk_level='medium',
+                created_at=datetime.utcnow()
+            )
+            db.session.add(audit_log)
+            
+            try:
+                db.session.commit()
+                result['success'] = True
+                result['recovery_id'] = recovery.id
+                result['user_info'] = user_info
+                
+                logger.info(f"Recovery record created: {recovery.id} for order {order_id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit recovery record: {str(e)}")
+                db.session.rollback()
+                result['error'] = '创建追缴记录失败'
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in create_recovery_record: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in create_recovery_record: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def detect_abnormal_behavior(order_id: str, behavior_type: str, details: Dict = None) -> Dict:
-        order = ParkingOrder.query.get(order_id)
-        if not order:
-            return {'error': 'Order not found', 'status': 'failed'}
-        
-        behavior = AbnormalBehavior(
-            id=generate_id('AB'),
-            order_id=order_id,
-            vehicle_id=order.vehicle_id,
-            lot_id=order.lot_id,
-            behavior_type=behavior_type,
-            details=details or {},
-            detected_at=datetime.utcnow(),
-            status='pending'
-        )
-        
-        db.session.add(behavior)
-        
-        recent_behaviors = AbnormalBehavior.query.filter(
-            AbnormalBehavior.vehicle_id == order.vehicle_id,
-            AbnormalBehavior.detected_at >= datetime.utcnow().replace(hour=0, minute=0, second=0)
-        ).count()
-        
-        risk_level = 'low'
-        if recent_behaviors >= AntiEvasionService.SUSPICIOUS_BEHAVIOR_THRESHOLD:
-            risk_level = 'high'
-            behavior.risk_level = 'high'
-            AntiEvasionService._handle_high_risk_behavior(order, behavior)
-        elif recent_behaviors >= 2:
-            risk_level = 'medium'
-            behavior.risk_level = 'medium'
-        
-        db.session.commit()
-        
-        return {
-            'behavior_id': behavior.id,
-            'risk_level': risk_level,
-            'recent_count': recent_behaviors,
-            'status': 'recorded'
+    def process_level_1_notification(recovery_id: str, operator_id: str = None) -> Dict:
+        result = {
+            'success': False,
+            'error': None,
+            'notification_sent': False
         }
+        
+        try:
+            recovery = RecoveryRecord.query.filter_by(id=recovery_id).first()
+            if not recovery:
+                result['error'] = '追缴记录不存在'
+                return result
+            
+            if recovery.status != 'pending':
+                result['error'] = f'追缴记录状态无效: {recovery.status}'
+                return result
+            
+            user = None
+            if recovery.user_id:
+                user = User.query.filter_by(id=recovery.user_id).first()
+            
+            if user and user.phone:
+                notification_sent = RecoveryService._send_sms_notification(
+                    phone=user.phone,
+                    plate_number=recovery.plate_number,
+                    amount=recovery.amount
+                )
+                result['notification_sent'] = notification_sent
+            else:
+                result['notification_sent'] = False
+                result['error'] = '未找到用户联系方式'
+            
+            recovery.status = 'processing'
+            recovery.level_1_completed_at = datetime.utcnow()
+            recovery.notes = f'已发送短信通知' if result['notification_sent'] else '无法发送通知'
+            
+            audit_log = AuditLog(
+                id=generate_id('AL'),
+                user_id=operator_id or 'system',
+                action='level_1_notification',
+                resource_type='recovery_record',
+                resource_id=recovery_id,
+                details={
+                    'notification_sent': result['notification_sent'],
+                    'has_user_phone': user is not None and user.phone is not None
+                },
+                risk_level='low',
+                created_at=datetime.utcnow()
+            )
+            db.session.add(audit_log)
+            
+            try:
+                db.session.commit()
+                result['success'] = True
+                logger.info(f"Level 1 notification processed for recovery: {recovery_id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit level 1 notification: {str(e)}")
+                db.session.rollback()
+                result['error'] = '处理通知失败'
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in process_level_1_notification: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in process_level_1_notification: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def _handle_high_risk_behavior(order: ParkingOrder, behavior: AbnormalBehavior):
-        is_blacklisted = Blacklist.query.filter_by(
-            plate_number=order.plate_number,
-            is_active=True
-        ).first()
+    def _send_sms_notification(phone: str, plate_number: str, amount: Decimal) -> bool:
+        logger.info(f"SMS notification would be sent to {phone}: 您的车辆 {plate_number} 欠费 {amount} 元，请尽快缴费。")
+        return True
+    
+    @staticmethod
+    def escalate_to_level_2(recovery_id: str, operator_id: str = None, reason: str = None) -> Dict:
+        result = {
+            'success': False,
+            'error': None
+        }
         
-        if not is_blacklisted:
+        try:
+            recovery = RecoveryRecord.query.filter_by(id=recovery_id).first()
+            if not recovery:
+                result['error'] = '追缴记录不存在'
+                return result
+            
+            if recovery.level != 'level_1':
+                result['error'] = f'当前级别不是level_1，无法升级'
+                return result
+            
+            if not recovery.level_1_completed_at:
+                result['error'] = '未完成level_1处理'
+                return result
+            
+            level_1_date = recovery.level_1_completed_at
+            days_since_level_1 = (datetime.utcnow() - level_1_date).days
+            
+            if days_since_level_1 < 3:
+                result['error'] = f'距离level_1处理未满3天，当前已过{days_since_level_1}天'
+                return result
+            
+            recovery.level = 'level_2'
+            recovery.level_2_started_at = datetime.utcnow()
+            recovery.status = 'processing'
+            
+            if reason:
+                recovery.notes = (recovery.notes or '') + f'\n升级原因: ' + reason
+            
+            plate_normalized = normalize_plate(recovery.plate_number)
             blacklist = Blacklist(
                 id=generate_id('BL'),
-                plate_number=order.plate_number,
-                reason=f'多次异常行为: {behavior.behavior_type}',
-                level='medium',
-                source='auto_detection',
+                plate_number=plate_normalized,
+                reason=f'欠费未缴费追缴升级: {reason or "超时未缴费"}',
+                level='high',
+                source='recovery_escalation',
                 effective_date=datetime.utcnow().date(),
-                expire_date=datetime.utcnow().date().replace(
-                    day=datetime.utcnow().day + AntiEvasionService.BLACKLIST_AUTO_DURATION_DAYS
-                ),
                 is_active=True
             )
             db.session.add(blacklist)
             
-            cache_key = f'blacklist:{order.plate_number}'
-            redis_client.setex(
-                cache_key,
-                86400,
-                json.dumps({
-                    'is_blacklisted': True,
-                    'level': 'medium',
-                    'reason': blacklist.reason
-                })
+            audit_log = AuditLog(
+                id=generate_id('AL'),
+                user_id=operator_id or 'system',
+                action='escalate_to_level_2',
+                resource_type='recovery_record',
+                resource_id=recovery_id,
+                details={
+                    'previous_level': 'level_1',
+                    'new_level': 'level_2',
+                    'added_to_blacklist': True
+                },
+                risk_level='high',
+                created_at=datetime.utcnow()
             )
-    
-    @staticmethod
-    def check_blacklist(plate_number: str, lot_id: str = None) -> Dict:
-        cache_key = f'blacklist:{plate_number}'
-        cached = redis_client.get(cache_key)
-        
-        if cached:
-            result = json.loads(cached)
-            if result.get('is_blacklisted'):
-                return {
-                    'is_blacklisted': True,
-                    'level': result.get('level', 'medium'),
-                    'reason': result.get('reason'),
-                    'from_cache': True
-                }
-        
-        query = Blacklist.query.filter_by(
-            plate_number=plate_number.upper(),
-            is_active=True
-        )
-        
-        if lot_id:
-            query = query.filter(
-                (Blacklist.lot_id == lot_id) | (Blacklist.lot_id.is_(None))
-            )
-        
-        blacklist = query.first()
-        
-        if blacklist:
-            result = {
-                'is_blacklisted': True,
-                'level': blacklist.level,
-                'reason': blacklist.reason,
-                'effective_date': blacklist.effective_date.isoformat() if blacklist.effective_date else None,
-                'expire_date': blacklist.expire_date.isoformat() if blacklist.expire_date else None,
-                'from_cache': False
-            }
+            db.session.add(audit_log)
             
-            redis_client.setex(cache_key, 3600, json.dumps({
-                'is_blacklisted': True,
-                'level': blacklist.level,
-                'reason': blacklist.reason
-            }))
+            try:
+                db.session.commit()
+                result['success'] = True
+                logger.info(f"Recovery escalated to level 2: {recovery_id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit escalation: {str(e)}")
+                db.session.rollback()
+                result['error'] = '升级追缴级别失败'
             
             return result
-        
-        redis_client.setex(cache_key, 3600, json.dumps({'is_blacklisted': False}))
-        
-        return {'is_blacklisted': False}
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in escalate_to_level_2: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in escalate_to_level_2: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def verify_entry_exit_consistency(
-        entry_plate: str, 
-        exit_plate: str,
-        entry_time: datetime,
-        exit_time: datetime,
-        lot_id: str
+    def escalate_to_level_3(recovery_id: str, operator_id: str = None, reason: str = None) -> Dict:
+        result = {
+            'success': False,
+            'error': None
+        }
+        
+        try:
+            recovery = RecoveryRecord.query.filter_by(id=recovery_id).first()
+            if not recovery:
+                result['error'] = '追缴记录不存在'
+                return result
+            
+            if recovery.level != 'level_2':
+                result['error'] = f'当前级别不是level_2，无法升级'
+                return result
+            
+            if not recovery.level_2_started_at:
+                result['error'] = '未开始level_2处理'
+                return result
+            
+            level_2_date = recovery.level_2_started_at
+            days_since_level_2 = (datetime.utcnow() - level_2_date).days
+            
+            if days_since_level_2 < 7:
+                result['error'] = f'距离level_2处理未满7天，当前已过{days_since_level_2}天'
+                return result
+            
+            recovery.level = 'level_3'
+            recovery.level_3_started_at = datetime.utcnow()
+            recovery.status = 'processing'
+            
+            if reason:
+                recovery.notes = (recovery.notes or '') + f'\n升级原因: ' + reason
+            
+            audit_log = AuditLog(
+                id=generate_id('AL'),
+                user_id=operator_id or 'system',
+                action='escalate_to_level_3',
+                resource_type='recovery_record',
+                resource_id=recovery_id,
+                details={
+                    'previous_level': 'level_2',
+                    'new_level': 'level_3',
+                    'reason': reason or '法律追偿'
+                },
+                risk_level='high',
+                created_at=datetime.utcnow()
+            )
+            db.session.add(audit_log)
+            
+            try:
+                db.session.commit()
+                result['success'] = True
+                logger.info(f"Recovery escalated to level 3: {recovery_id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit escalation: {str(e)}")
+                db.session.rollback()
+                result['error'] = '升级追缴级别失败'
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in escalate_to_level_3: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in escalate_to_level_3: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
+    
+    @staticmethod
+    def resolve_recovery(
+        recovery_id: str,
+        payment_amount: Decimal,
+        payment_method: str,
+        operator_id: str = None,
+        notes: str = None
     ) -> Dict:
         result = {
-            'is_consistent': True,
-            'issues': [],
-            'risk_assessment': 'low'
+            'success': False,
+            'error': None
         }
         
-        similarity = calculate_plate_similarity(entry_plate, exit_plate)
-        
-        if similarity < 0.9:
-            result['is_consistent'] = False
-            result['issues'].append({
-                'type': 'plate_mismatch',
-                'message': f'入场车牌({entry_plate})与出场车牌({exit_plate})不匹配',
-                'similarity': similarity
-            })
+        try:
+            recovery = RecoveryRecord.query.filter_by(id=recovery_id).first()
+            if not recovery:
+                result['error'] = '追缴记录不存在'
+                return result
             
-            if similarity < 0.7:
-                result['risk_assessment'] = 'high'
-            else:
-                result['risk_assessment'] = 'medium'
-        
-        duration = (exit_time - entry_time).total_seconds() / 60
-        
-        if duration < 2:
-            result['issues'].append({
-                'type': 'suspicious_duration',
-                'message': f'停车时长{duration:.1f}分钟异常短暂',
-                'duration_minutes': duration
-            })
-            result['risk_assessment'] = 'medium' if result['risk_assessment'] == 'low' else result['risk_assessment']
-        
-        if result['issues']:
-            AntiEvasionService.detect_abnormal_behavior(
-                order_id=None,
-                behavior_type='plate_mismatch' if similarity < 0.9 else 'suspicious_activity',
-                details={
-                    'entry_plate': entry_plate,
-                    'exit_plate': exit_plate,
-                    'similarity': similarity,
-                    'duration_minutes': duration,
-                    'lot_id': lot_id
-                }
+            if recovery.status == 'resolved':
+                result['error'] = '该追缴记录已解决'
+                return result
+            
+            order = ParkingOrder.query.filter_by(id=recovery.order_id).first()
+            if not order:
+                result['error'] = '订单不存在'
+                return result
+            
+            if payment_amount < recovery.amount:
+                result['error'] = f'支付金额{payment_amount}小于应缴金额{recovery.amount}'
+                return result
+            
+            transaction = PaymentTransaction(
+                id=generate_id('PT'),
+                order_id=order.id,
+                user_id=order.user_id,
+                payment_method=payment_method,
+                amount=recovery.amount,
+                final_amount=payment_amount,
+                status='success',
+                paid_at=datetime.utcnow(),
+                created_at=datetime.utcnow()
             )
-        
-        return result
+            db.session.add(transaction)
+            
+            order.status = 'completed'
+            order.paid_at = datetime.utcnow()
+            
+            recovery.status = 'resolved'
+            recovery.resolved_at = datetime.utcnow()
+            recovery.resolved_by = operator_id
+            recovery.payment_amount = payment_amount
+            recovery.payment_method = payment_method
+            recovery.notes = notes
+            
+            plate_normalized = normalize_plate(recovery.plate_number)
+            blacklist = Blacklist.query.filter_by(
+                plate_number=plate_normalized,
+                is_active=True
+            ).first()
+            
+            if blacklist:
+                blacklist.is_active = False
+                blacklist.release_reason = '已补缴费用'
+                blacklist.released_at = datetime.utcnow()
+            
+            audit_log = AuditLog(
+                id=generate_id('AL'),
+                user_id=operator_id or 'system',
+                action='resolve_recovery',
+                resource_type='recovery_record',
+                resource_id=recovery_id,
+                details={
+                    'order_id': recovery.order_id,
+                    'payment_amount': float(payment_amount),
+                    'payment_method': payment_method,
+                    'blacklist_released': blacklist is not None
+                },
+                risk_level='low',
+                created_at=datetime.utcnow()
+            )
+            db.session.add(audit_log)
+            
+            try:
+                db.session.commit()
+                result['success'] = True
+                logger.info(f"Recovery resolved: {recovery_id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit recovery resolution: {str(e)}")
+                db.session.rollback()
+                result['error'] = '解决追缴失败'
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in resolve_recovery: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in resolve_recovery: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def release_blacklist(plate_number: str, reason: str = None) -> Dict:
-        blacklist = Blacklist.query.filter_by(
-            plate_number=plate_number.upper(),
-            is_active=True
-        ).first()
-        
-        if not blacklist:
-            return {'error': 'Blacklist record not found', 'status': 'failed'}
-        
-        blacklist.is_active = False
-        blacklist.release_reason = reason or '手动解除'
-        blacklist.released_at = datetime.utcnow()
-        
-        cache_key = f'blacklist:{plate_number}'
-        redis_client.delete(cache_key)
-        
-        db.session.commit()
-        
-        return {
-            'status': 'released',
-            'plate_number': plate_number,
-            'release_reason': blacklist.release_reason
-        }
-    
-    @staticmethod
-    def get_suspicious_vehicles(lot_id: str = None, limit: int = 100) -> List[Dict]:
-        query = AbnormalBehavior.query.filter_by(status='pending')
-        
-        if lot_id:
-            query = query.filter_by(lot_id=lot_id)
-        
-        behaviors = query.order_by(AbnormalBehavior.detected_at.desc()).limit(limit).all()
-        
-        return [
-            {
-                'id': b.id,
-                'order_id': b.order_id,
-                'vehicle_id': b.vehicle_id,
-                'behavior_type': b.behavior_type,
-                'risk_level': b.risk_level,
-                'detected_at': b.detected_at.isoformat(),
-                'details': b.details
-            }
-            for b in behaviors
-        ]
+    def get_pending_recoveries(
+        lot_id: str = None,
+        level: str = None,
+        limit: int = 100
+    ) -> List[Dict]:
+        try:
+            query = RecoveryRecord.query.filter_by(status='pending')
+            
+            if lot_id:
+                query = query.filter_by(lot_id=lot_id)
+            
+            if level:
+                query = query.filter_by(level=level)
+            
+            recoveries = query.order_by(RecoveryRecord.created_at.desc()).limit(limit).all()
+            
+            return [
+                {
+                    'id': r.id,
+                    'order_id': r.order_id,
+                    'plate_number': r.plate_number,
+                    'lot_id': r.lot_id,
+                    'user_id': r.user_id,
+                    'level': r.level,
+                    'level_name': RecoveryService.RECOVERY_LEVELS.get(r.level),
+                    'amount': float(r.amount),
+                    'reason': r.reason,
+                    'status': r.status,
+                    'created_at': r.created_at.isoformat() if r.created_at else None
+                }
+                for r in recoveries
+            ]
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in get_pending_recoveries: {str(e)}")
+            return []
+        except Exception as e:
+            logger.error(f"Unexpected error in get_pending_recoveries: {str(e)}")
+            return []

@@ -1,293 +1,567 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional
-import json
 import logging
+import json
+
+from sqlalchemy.exc import SQLAlchemyError
+from redis.exceptions import RedisError
 
 from app.extensions import db, redis_client
 from app.models import (
-    User, Member, ParkingOrder, Vehicle, ParkingSpace, PaymentTransaction
+    ParkingOrder, ParkingLot, ParkingZone, ParkingSpace, Vehicle,
+    PaymentTransaction
 )
-from app.utils.helpers import generate_id
-from app.utils.encryption import hash_password, verify_password
+from app.utils.helpers import generate_id, safe_json_loads
+from app.utils.plate_recognition import normalize_plate
+from app.services.anti_evasion_service import AntiEvasionService
+from app.services.billing_service import BillingService
+from app.services.payment_service import PaymentService
 
 logger = logging.getLogger(__name__)
 
-class UserService:
-    MEMBER_DISCOUNT_TIERS = {
-        'bronze': 0.05,
-        'silver': 0.10,
-        'gold': 0.15,
-        'platinum': 0.20
-    }
+class ParkingService:
+    GATE_EVENT_ENTRY = 'entry'
+    GATE_EVENT_EXIT = 'exit'
+    
+    ORDER_STATUS_ACTIVE = 'active'
+    ORDER_STATUS_COMPLETED = 'completed'
+    ORDER_STATUS_CANCELLED = 'cancelled'
+    ORDER_STATUS_ABNORMAL = 'abnormal'
     
     @staticmethod
-    def register_user(user_data: Dict) -> Dict:
-        existing = User.query.filter_by(phone=user_data.get('phone')).first()
-        if existing:
-            return {'error': 'Phone number already registered', 'status': 'failed'}
-        
-        user = User(
-            id=generate_id('U'),
-            username=user_data.get('username'),
-            phone=user_data.get('phone'),
-            email=user_data.get('email'),
-            status='active'
-        )
-        
-        if user_data.get('password'):
-            user.password_hash = hash_password(user_data['password'])
-        
-        db.session.add(user)
-        db.session.commit()
-        
-        logger.info(f'User registered: {user.id}')
-        
-        return {
-            'status': 'success',
-            'user_id': user.id,
-            'username': user.username,
-            'phone': user.phone
+    def process_entry(
+        plate_number: str,
+        lot_id: str,
+        entry_time: datetime = None,
+        user_id: str = None,
+        vehicle_type: str = 'car',
+        confidence: float = 1.0,
+        device_id: str = None
+    ) -> Dict:
+        result = {
+            'success': False,
+            'error': None,
+            'order_id': None,
+            'order': None,
+            'warnings': []
         }
+        
+        try:
+            if not plate_number:
+                result['error'] = '车牌号不能为空'
+                return result
+            
+            if not lot_id:
+                result['error'] = '停车场ID不能为空'
+                return result
+            
+            plate_normalized = normalize_plate(plate_number)
+            
+            verification = AntiEvasionService.verify_plate_recognition(
+                raw_plate=plate_number,
+                confidence=confidence,
+                lot_id=lot_id
+            )
+            
+            if not verification['is_valid']:
+                result['warnings'].extend(verification.get('issues', []))
+            
+            if verification['suggestions']:
+                result['warnings'].append({
+                    'type': 'plate_correction',
+                    'message': '车牌号已自动校正',
+                    'original': plate_number,
+                    'corrected': verification['corrected_plate']
+                })
+                plate_normalized = verification['corrected_plate']
+            
+            blacklist_check = AntiEvasionService.check_blacklist(
+                plate_number=plate_normalized,
+                lot_id=lot_id
+            )
+            
+            if blacklist_check.get('is_blacklisted'):
+                result['error'] = '该车辆在黑名单中，禁止入场'
+                result['blacklist_info'] = {
+                    'level': blacklist_check.get('level'),
+                    'reason': blacklist_check.get('reason')
+                }
+                logger.warning(f"Blacklisted vehicle denied entry: {plate_normalized}")
+                return result
+            
+            existing_active = ParkingOrder.query.filter_by(
+                plate_number=plate_normalized,
+                lot_id=lot_id,
+                status=ParkingService.ORDER_STATUS_ACTIVE
+            ).first()
+            
+            if existing_active:
+                result['success'] = True
+                result['order_id'] = existing_active.id
+                result['order'] = existing_active.to_dict()
+                result['warnings'].append({
+                    'type': 'duplicate_entry',
+                    'message': '该车辆已有在场记录'
+                })
+                logger.info(f"Duplicate entry detected for: {plate_normalized}")
+                return result
+            
+            lot = ParkingLot.query.filter_by(id=lot_id).first()
+            if not lot:
+                result['error'] = '停车场不存在'
+                return result
+            
+            available_space = ParkingService._find_available_space(lot_id, vehicle_type)
+            
+            if entry_time is None:
+                entry_time = datetime.utcnow()
+            
+            vehicle = Vehicle.query.filter_by(plate_number=plate_normalized).first()
+            if not vehicle and user_id:
+                vehicle = Vehicle(
+                    id=generate_id('V'),
+                    user_id=user_id,
+                    plate_number=plate_normalized,
+                    vehicle_type=vehicle_type,
+                    created_at=datetime.utcnow()
+                )
+                db.session.add(vehicle)
+            
+            order = ParkingOrder(
+                id=generate_id('PO'),
+                lot_id=lot_id,
+                zone_id=available_space.zone_id if available_space else None,
+                space_id=available_space.id if available_space else None,
+                vehicle_id=vehicle.id if vehicle else None,
+                user_id=user_id,
+                plate_number=plate_normalized,
+                vehicle_type=vehicle_type,
+                entry_time=entry_time,
+                entry_device_id=device_id,
+                status=ParkingService.ORDER_STATUS_ACTIVE,
+                created_at=datetime.utcnow()
+            )
+            
+            db.session.add(order)
+            
+            if available_space:
+                available_space.is_occupied = True
+                available_space.occupied_since = entry_time
+            
+            try:
+                db.session.commit()
+                result['success'] = True
+                result['order_id'] = order.id
+                result['order'] = order.to_dict()
+                
+                if available_space:
+                    result['space_info'] = {
+                        'id': available_space.id,
+                        'space_number': available_space.space_number,
+                        'zone_id': available_space.zone_id
+                    }
+                
+                cache_key = f'order:active:{plate_normalized}:{lot_id}'
+                try:
+                    redis_client.setex(
+                        cache_key,
+                        86400,
+                        json.dumps({
+                            'order_id': order.id,
+                            'plate_number': plate_normalized,
+                            'entry_time': entry_time.isoformat()
+                        }, default=str)
+                    )
+                except RedisError as e:
+                    logger.warning(f"Redis cache error: {str(e)}")
+                
+                logger.info(f"Vehicle entry processed: {plate_normalized}, order: {order.id}")
+            except SQLAlchemyError as e:
+                logger.error(f"Failed to commit entry: {str(e)}")
+                db.session.rollback()
+                result['error'] = '入场登记失败'
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in process_entry: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in process_entry: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def authenticate_user(phone: str, password: str) -> Dict:
-        user = User.query.filter_by(phone=phone).first()
-        
-        if not user or not verify_password(password, user.password_hash):
-            return {'error': 'Invalid credentials', 'status': 'failed'}
-        
-        if user.status != 'active':
-            return {'error': 'Account is not active', 'status': 'failed'}
-        
-        user.last_login = datetime.utcnow()
-        db.session.commit()
-        
-        return {
-            'status': 'success',
-            'user_id': user.id,
-            'username': user.username,
-            'phone': user.phone,
-            'is_member': user.member is not None
+    def _find_available_space(lot_id: str, vehicle_type: str = 'car') -> Optional[ParkingSpace]:
+        try:
+            query = ParkingSpace.query.filter_by(
+                lot_id=lot_id,
+                is_occupied=False
+            )
+            
+            if vehicle_type:
+                query = query.filter(
+                    (ParkingSpace.vehicle_type == vehicle_type) | (ParkingSpace.vehicle_type.is_(None))
+                )
+            
+            available_space = query.order_by(ParkingSpace.priority.desc()).first()
+            
+            return available_space
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in _find_available_space: {str(e)}")
+            return None
+    
+    @staticmethod
+    def process_exit(
+        plate_number: str,
+        lot_id: str,
+        exit_time: datetime = None,
+        payment_method: str = None,
+        confidence: float = 1.0,
+        device_id: str = None
+    ) -> Dict:
+        result = {
+            'success': False,
+            'error': None,
+            'order_id': None,
+            'order': None,
+            'payment_info': None,
+            'gate_should_open': False
         }
+        
+        try:
+            if not plate_number:
+                result['error'] = '车牌号不能为空'
+                return result
+            
+            if not lot_id:
+                result['error'] = '停车场ID不能为空'
+                return result
+            
+            plate_normalized = normalize_plate(plate_number)
+            
+            order = ParkingOrder.query.filter_by(
+                plate_number=plate_normalized,
+                lot_id=lot_id,
+                status=ParkingService.ORDER_STATUS_ACTIVE
+            ).order_by(ParkingOrder.entry_time.desc()).first()
+            
+            if not order:
+                result['error'] = '未找到有效的入场记录'
+                result['gate_should_open'] = False
+                
+                AntiEvasionService.detect_abnormal_behavior(
+                    order_id=None,
+                    behavior_type='abnormal_exit',
+                    details={
+                        'plate_number': plate_normalized,
+                        'lot_id': lot_id,
+                        'message': '出场时未找到入场记录'
+                    },
+                    risk_level='medium'
+                )
+                
+                logger.warning(f"Exit without entry: {plate_normalized}")
+                return result
+            
+            if exit_time is None:
+                exit_time = datetime.utcnow()
+            
+            if order.entry_time:
+                consistency = AntiEvasionService.verify_entry_exit_consistency(
+                    entry_plate=order.plate_number,
+                    exit_plate=plate_normalized,
+                    entry_time=order.entry_time,
+                    exit_time=exit_time,
+                    lot_id=lot_id
+                )
+                
+                if not consistency['is_consistent']:
+                    result['error'] = '出场验证不通过，请联系管理员'
+                    result['consistency_issues'] = consistency['issues']
+                    result['gate_should_open'] = False
+                    logger.warning(f"Consistency check failed for order {order.id}: {consistency['issues']}")
+                    return result
+            
+            billing_result = BillingService.calculate_parking_fee(
+                order_id=order.id,
+                exit_time=exit_time
+            )
+            
+            if not billing_result.get('success'):
+                result['error'] = billing_result.get('error', '费用计算失败')
+                return result
+            
+            final_amount = billing_result.get('final_amount', Decimal('0'))
+            
+            if final_amount <= Decimal('0'):
+                return ParkingService._process_free_exit(order, exit_time, device_id, result)
+            
+            if order.pre_paid:
+                return ParkingService._process_prepaid_exit(order, exit_time, device_id, result)
+            
+            if payment_method:
+                payment_result = ParkingService._process_payment_at_exit(
+                    order=order,
+                    final_amount=final_amount,
+                    payment_method=payment_method
+                )
+                
+                if payment_result.get('success'):
+                    return ParkingService._complete_exit(order, exit_time, device_id, payment_result, result)
+                else:
+                    result['error'] = payment_result.get('error', '支付失败')
+                    return result
+            
+            result['error'] = '请先完成支付'
+            result['payment_required'] = True
+            result['amount'] = float(final_amount)
+            result['billing_details'] = billing_result
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in process_exit: {str(e)}")
+            db.session.rollback()
+            result['error'] = '系统错误，请稍后重试'
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error in process_exit: {str(e)}")
+            result['error'] = '系统错误，请稍后重试'
+            return result
     
     @staticmethod
-    def become_member(user_id: str, member_plan: str = 'bronze') -> Dict:
-        user = User.query.get(user_id)
-        if not user:
-            return {'error': 'User not found', 'status': 'failed'}
-        
-        if user.member:
-            return {'error': 'User is already a member', 'status': 'failed'}
-        
-        now = datetime.utcnow()
-        expire_date = now.replace(year=now.year + 1)
-        
-        member = Member(
-            id=generate_id('M'),
-            user_id=user_id,
-            member_level=member_plan,
-            points=0,
-            join_date=now.date(),
-            expire_date=expire_date.date(),
-            status='active'
-        )
-        
-        db.session.add(member)
-        db.session.commit()
-        
-        logger.info(f'User {user_id} became {member_plan} member')
-        
-        return {
-            'status': 'success',
-            'member_id': member.id,
-            'member_level': member.member_level,
-            'discount_rate': UserService.MEMBER_DISCOUNT_TIERS.get(member_plan, 0),
-            'expire_date': expire_date.isoformat()
-        }
+    def _process_free_exit(
+        order: ParkingOrder,
+        exit_time: datetime,
+        device_id: str,
+        result: Dict
+    ) -> Dict:
+        try:
+            order.status = ParkingService.ORDER_STATUS_COMPLETED
+            order.exit_time = exit_time
+            order.exit_device_id = device_id
+            order.total_amount = Decimal('0')
+            order.paid_at = exit_time
+            
+            if order.space_id:
+                space = ParkingSpace.query.filter_by(id=order.space_id).first()
+                if space:
+                    space.is_occupied = False
+                    space.occupied_since = None
+            
+            db.session.commit()
+            
+            result['success'] = True
+            result['order_id'] = order.id
+            result['order'] = order.to_dict()
+            result['gate_should_open'] = True
+            result['amount'] = 0.0
+            
+            cache_key = f'order:active:{order.plate_number}:{order.lot_id}'
+            try:
+                redis_client.delete(cache_key)
+            except RedisError:
+                pass
+            
+            logger.info(f"Free exit processed: {order.plate_number}, order: {order.id}")
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in _process_free_exit: {str(e)}")
+            db.session.rollback()
+            result['error'] = '出场处理失败'
+            return result
     
     @staticmethod
-    def get_member_discount(user_id: str, base_amount: Decimal) -> Dict:
-        user = User.query.get(user_id)
-        if not user or not user.member:
-            return {
-                'is_member': False,
-                'discount_amount': Decimal('0'),
-                'final_amount': base_amount
-            }
-        
-        member = user.member
-        discount_rate = UserService.MEMBER_DISCOUNT_TIERS.get(member.member_level, 0)
-        discount_amount = base_amount * Decimal(str(discount_rate))
-        final_amount = base_amount - discount_amount
-        
-        return {
-            'is_member': True,
-            'member_level': member.member_level,
-            'discount_rate': discount_rate,
-            'base_amount': float(base_amount),
-            'discount_amount': float(discount_amount),
-            'final_amount': float(final_amount)
-        }
+    def _process_prepaid_exit(
+        order: ParkingOrder,
+        exit_time: datetime,
+        device_id: str,
+        result: Dict
+    ) -> Dict:
+        try:
+            order.status = ParkingService.ORDER_STATUS_COMPLETED
+            order.exit_time = exit_time
+            order.exit_device_id = device_id
+            
+            if order.space_id:
+                space = ParkingSpace.query.filter_by(id=order.space_id).first()
+                if space:
+                    space.is_occupied = False
+                    space.occupied_since = None
+            
+            db.session.commit()
+            
+            result['success'] = True
+            result['order_id'] = order.id
+            result['order'] = order.to_dict()
+            result['gate_should_open'] = True
+            result['pre_paid'] = True
+            
+            cache_key = f'order:active:{order.plate_number}:{order.lot_id}'
+            try:
+                redis_client.delete(cache_key)
+            except RedisError:
+                pass
+            
+            logger.info(f"Prepaid exit processed: {order.plate_number}, order: {order.id}")
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in _process_prepaid_exit: {str(e)}")
+            db.session.rollback()
+            result['error'] = '出场处理失败'
+            return result
     
     @staticmethod
-    def pre_pay_order(order_id: str, user_id: str, payment_method: str) -> Dict:
-        order = ParkingOrder.query.get(order_id)
-        if not order:
-            return {'error': 'Order not found', 'status': 'failed'}
-        
-        if order.status != 'active':
-            return {'error': 'Order is not active', 'status': 'failed'}
-        
-        if order.pre_paid:
-            return {'error': 'Order already pre-paid', 'status': 'failed'}
-        
-        from app.services.billing_service import BillingService
-        billing_result = BillingService.calculate_parking_fee(
-            order_id,
-            user_id=user_id
-        )
-        
-        if billing_result.get('error'):
-            return billing_result
-        
-        final_amount = billing_result['final_amount']
-        
-        transaction = PaymentTransaction(
-            id=generate_id('PT'),
-            order_id=order_id,
-            user_id=user_id,
+    def _process_payment_at_exit(
+        order: ParkingOrder,
+        final_amount: Decimal,
+        payment_method: str
+    ) -> Dict:
+        payment_result = PaymentService.create_transaction(
+            order_id=order.id,
+            user_id=order.user_id,
+            amount=final_amount,
             payment_method=payment_method,
-            amount=billing_result['base_amount'],
-            discount_amount=billing_result.get('discount_amount', 0),
-            final_amount=final_amount,
-            status='pending',
-            expired_at=datetime.utcnow() + timedelta(minutes=15)
+            expire_minutes=5
         )
         
-        db.session.add(transaction)
-        db.session.commit()
+        if not payment_result.get('success'):
+            return payment_result
         
-        return {
-            'status': 'pending_payment',
-            'transaction_id': transaction.id,
-            'order_id': order_id,
-            'amount': float(final_amount),
-            'payment_method': payment_method,
-            'expired_at': transaction.expired_at.isoformat(),
-            'billing_details': billing_result
-        }
-    
-    @staticmethod
-    def find_vehicle(plate_number: str, lot_id: str = None) -> Dict:
-        cache_key = f'vehicle_location:{plate_number}'
-        cached = redis_client.get(cache_key)
-        
-        if cached:
-            return json.loads(cached)
-        
-        query = ParkingOrder.query.filter_by(
-            plate_number=plate_number.upper(),
-            status='active'
-        )
-        
-        if lot_id:
-            query = query.filter_by(lot_id=lot_id)
-        
-        order = query.first()
-        
-        if not order:
-            result = {'found': False, 'message': 'Vehicle not found in parking lot'}
-        else:
-            space = ParkingSpace.query.get(order.space_id) if order.space_id else None
+        transaction = payment_result.get('transaction')
+        if transaction:
+            process_result = PaymentService.process_payment(
+                transaction_id=transaction.get('id'),
+                payment_info={'auto_process': True}
+            )
             
-            result = {
-                'found': True,
-                'order_id': order.id,
-                'plate_number': order.plate_number,
-                'lot_id': order.lot_id,
-                'zone_id': order.zone_id,
-                'space_number': space.space_number if space else None,
-                'entry_time': order.entry_time.isoformat() if order.entry_time else None,
-                'current_duration_minutes': (datetime.utcnow() - order.entry_time).total_seconds() / 60 if order.entry_time else 0
-            }
+            return process_result
+        
+        return {'success': False, 'error': '支付订单创建失败'}
+    
+    @staticmethod
+    def _complete_exit(
+        order: ParkingOrder,
+        exit_time: datetime,
+        device_id: str,
+        payment_result: Dict,
+        result: Dict
+    ) -> Dict:
+        try:
+            order.status = ParkingService.ORDER_STATUS_COMPLETED
+            order.exit_time = exit_time
+            order.exit_device_id = device_id
+            order.paid_at = exit_time
             
-            if space and space.zone:
-                result['zone_name'] = space.zone.name
-                result['level'] = space.zone.level
-        
-        redis_client.setex(cache_key, 60, json.dumps(result))
-        
-        return result
+            if order.space_id:
+                space = ParkingSpace.query.filter_by(id=order.space_id).first()
+                if space:
+                    space.is_occupied = False
+                    space.occupied_since = None
+            
+            db.session.commit()
+            
+            result['success'] = True
+            result['order_id'] = order.id
+            result['order'] = order.to_dict()
+            result['payment_info'] = payment_result
+            result['gate_should_open'] = True
+            
+            cache_key = f'order:active:{order.plate_number}:{order.lot_id}'
+            try:
+                redis_client.delete(cache_key)
+            except RedisError:
+                pass
+            
+            logger.info(f"Exit completed: {order.plate_number}, order: {order.id}")
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in _complete_exit: {str(e)}")
+            db.session.rollback()
+            result['error'] = '出场处理失败'
+            return result
     
     @staticmethod
-    def add_vehicle(user_id: str, vehicle_data: Dict) -> Dict:
-        user = User.query.get(user_id)
-        if not user:
-            return {'error': 'User not found', 'status': 'failed'}
-        
-        plate_number = vehicle_data.get('plate_number', '').upper().replace(' ', '')
-        
-        existing = Vehicle.query.filter_by(plate_number=plate_number).first()
-        if existing:
-            return {'error': 'Vehicle already registered', 'status': 'failed'}
-        
-        vehicle = Vehicle(
-            id=generate_id('V'),
-            user_id=user_id,
-            plate_number=plate_number,
-            vehicle_type=vehicle_data.get('vehicle_type', 'car'),
-            brand=vehicle_data.get('brand'),
-            model=vehicle_data.get('model'),
-            color=vehicle_data.get('color'),
-            is_default=vehicle_data.get('is_default', False)
-        )
-        
-        db.session.add(vehicle)
-        db.session.commit()
-        
-        logger.info(f'Vehicle added: {vehicle.id} for user {user_id}')
-        
-        return {
-            'status': 'success',
-            'vehicle_id': vehicle.id,
-            'plate_number': vehicle.plate_number
+    def get_active_orders(lot_id: str = None, limit: int = 100) -> List[Dict]:
+        try:
+            query = ParkingOrder.query.filter_by(
+                status=ParkingService.ORDER_STATUS_ACTIVE
+            )
+            
+            if lot_id:
+                query = query.filter_by(lot_id=lot_id)
+            
+            orders = query.order_by(ParkingOrder.entry_time.desc()).limit(limit).all()
+            
+            return [order.to_dict() for order in orders]
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in get_active_orders: {str(e)}")
+            return []
+    
+    @staticmethod
+    def get_parking_statistics(lot_id: str, date: datetime = None) -> Dict:
+        result = {
+            'lot_id': lot_id,
+            'total_entries': 0,
+            'total_exits': 0,
+            'current_occupied': 0,
+            'total_revenue': Decimal('0'),
+            'average_duration': 0
         }
-    
-    @staticmethod
-    def get_user_vehicles(user_id: str) -> List[Dict]:
-        vehicles = Vehicle.query.filter_by(user_id=user_id).all()
         
-        return [
-            {
-                'id': v.id,
-                'plate_number': v.plate_number,
-                'vehicle_type': v.vehicle_type,
-                'brand': v.brand,
-                'model': v.model,
-                'color': v.color,
-                'is_default': v.is_default
-            }
-            for v in vehicles
-        ]
-    
-    @staticmethod
-    def get_parking_history(user_id: str, limit: int = 20) -> List[Dict]:
-        orders = ParkingOrder.query.filter_by(
-            user_id=user_id
-        ).order_by(ParkingOrder.entry_time.desc()).limit(limit).all()
-        
-        return [
-            {
-                'id': o.id,
-                'plate_number': o.plate_number,
-                'lot_id': o.lot_id,
-                'entry_time': o.entry_time.isoformat() if o.entry_time else None,
-                'exit_time': o.exit_time.isoformat() if o.exit_time else None,
-                'duration_minutes': o.duration_minutes,
-                'total_amount': float(o.total_amount) if o.total_amount else None,
-                'status': o.status,
-                'pre_paid': o.pre_paid
-            }
-            for o in orders
-        ]
+        try:
+            if date is None:
+                date = datetime.utcnow().date()
+            
+            day_start = datetime.combine(date, datetime.min.time())
+            day_end = day_start + timedelta(days=1)
+            
+            entries = ParkingOrder.query.filter(
+                ParkingOrder.lot_id == lot_id,
+                ParkingOrder.entry_time >= day_start,
+                ParkingOrder.entry_time < day_end
+            ).count()
+            
+            exits = ParkingOrder.query.filter(
+                ParkingOrder.lot_id == lot_id,
+                ParkingOrder.exit_time >= day_start,
+                ParkingOrder.exit_time < day_end,
+                ParkingOrder.status == ParkingService.ORDER_STATUS_COMPLETED
+            ).count()
+            
+            occupied = ParkingOrder.query.filter_by(
+                lot_id=lot_id,
+                status=ParkingService.ORDER_STATUS_ACTIVE
+            ).count()
+            
+            from sqlalchemy import func
+            revenue = db.session.query(
+                func.sum(ParkingOrder.total_amount)
+            ).filter(
+                ParkingOrder.lot_id == lot_id,
+                ParkingOrder.exit_time >= day_start,
+                ParkingOrder.exit_time < day_end,
+                ParkingOrder.status == ParkingService.ORDER_STATUS_COMPLETED
+            ).scalar()
+            
+            result.update({
+                'total_entries': entries,
+                'total_exits': exits,
+                'current_occupied': occupied,
+                'total_revenue': float(revenue or Decimal('0'))
+            })
+            
+            return result
+            
+        except SQLAlchemyError as e:
+            logger.error(f"Database error in get_parking_statistics: {str(e)}")
+            return result

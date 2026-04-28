@@ -1,44 +1,19 @@
-from app import create_app, db
-from app.models import (
-    ParkingLot, ParkingZone, ParkingSpace,
-    Vehicle, ParkingOrder,
-    PaymentTransaction, Invoice,
-    User, Member, Blacklist,
-    SystemLog, AuditLog, DisasterRecovery,
-    PricingRule, ZonePricing,
-    AbnormalBehavior, RecoveryRecord, Reconciliation
-)
-
-app = create_app()
-
-@app.shell_context_processor
-def make_shell_context():
-    return {
-        'db': db,
-        'ParkingLot': ParkingLot,
-        'ParkingZone': ParkingZone,
-        'ParkingSpace': ParkingSpace,
-        'Vehicle': Vehicle,
-        'ParkingOrder': ParkingOrder,
-        'PaymentTransaction': PaymentTransaction,
-        'Invoice': Invoice,
-        'User': User,
-        'Member': Member,
-        'Blacklist': Blacklist,
-        'SystemLog': SystemLog,
-        'AuditLog': AuditLog,
-        'DisasterRecovery': DisasterRecovery,
-        'PricingRule': PricingRule,
-        'ZonePricing': ZonePricing,
-        'AbnormalBehavior': AbnormalBehavior,
-        'RecoveryRecord': RecoveryRecord,
-        'Reconciliation': Reconciliation
-    }
-
-@app.cli.command()
-def init_db():
-    db.create_all()
-    print('Database initialized!')
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+Flask==3.0.0
+Flask-SQLAlchemy==3.1.1
+Flask-Migrate==4.0.5
+Flask-JWT-Extended==4.6.0
+Flask-Limiter==3.5.0
+SQLAlchemy==2.0.23
+redis==5.0.1
+python-dotenv==1.0.0
+cryptography==41.0.7
+bcrypt==4.1.1
+Werkzeug==3.0.1
+itsdangerous==2.1.2
+click==8.1.7
+greenlet==3.0.2
+importlib-metadata==7.0.0
+typing-extensions==4.9.0
+packaging==23.2
+python-dateutil==2.8.2
+six==1.16.0
